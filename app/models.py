@@ -27,3 +27,6 @@ class Finding:
     risk_level: str
     reasons: List[str]
     recommendations: List[str]
+    llm_summary: Optional[str] = None
+    llm_impact: Optional[str] = None
+    llm_suggestions: List[str] = field(default_factory=list)
