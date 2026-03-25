@@ -1,0 +1,18 @@
+splunk-search-audit-agent/
+├─ app/
+│  ├─ main.py
+│  ├─ collector.py
+│  ├─ normalizer.py
+│  ├─ rules.py
+│  ├─ llm_explainer.py
+│  ├─ reporter.py
+│  └─ models.py
+├─ config/
+│  └─ settings.yaml
+├─ output/
+│  ├─ latest.json
+│  ├─ latest.csv
+│  └─ latest.md
+├─ requirements.txt
+├─ Dockerfile
+└─ cronjob.yamlp
