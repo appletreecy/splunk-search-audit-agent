@@ -16,3 +16,14 @@ splunk-search-audit-agent/
 ├─ requirements.txt
 ├─ Dockerfile
 └─ cronjob.yamlp
+
+app/
+  __init__.py
+  collector.py
+  database.py
+  delta.py
+  llm_delta_explainer.py
+  main.py
+  .env
+docker-compose.yml
+requirements.txt

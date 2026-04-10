@@ -1,106 +1,386 @@
-from pathlib import Path
+import os
+from datetime import datetime
+
+import requests
 from dotenv import load_dotenv
 
 from app.collector import SplunkCollector
-from app.normalizer import normalize_saved_search
-from app.rules import score_search
-from app.reporter import write_csv, write_json, write_markdown
-from app.llm_explainer import LLMExplainer
+from app.database import (
+    delete_deltas_for_to_snapshot_date,
+    delete_llm_analysis_for_to_snapshot_date,
+    delete_snapshot_for_date,
+    get_delta_rows_by_to_snapshot_date,
+    get_high_risk_llm_analysis_rows_by_snapshot_date,
+    get_previous_snapshot_date,
+    get_snapshot_by_date,
+    get_snapshot_row_by_date_and_name,
+    init_db,
+    insert_delta_rows,
+    insert_llm_analysis_rows,
+    insert_saved_search_snapshots,
+    insert_snapshot_run,
+    test_connection,
+)
+from app.delta import diff_snapshots
+from app.llm_delta_explainer import LLMDeltaExplainer
+from app.llm_search_builder import LLMSavedSearchBuilder
+from app.risk_signals import calculate_overlap_signals
 
-import os
-
-# Load env file from app/.env
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(str(ENV_PATH))
 
 def env_bool(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
-    return value.strip().lower() in ("true", "t", "yes", "1", "on", "y")
+    return value.strip().lower() in ("1", "true", "t", "yes", "y", "on")
 
-def env_int(name: str, default: int) -> int:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        return default
 
-def should_send_to_llm(saved_search, finding, min_score: int) -> bool:
-    # testing filter: only send searches whose name contains "scao_notable"
-    name = (saved_search.name or "").lower()
-    if "scao_notable" not in name:
-        return False
+def group_deltas_by_saved_search(delta_rows, old_data, new_data):
+    grouped = {}
 
-    return finding.risk_score >= min_score
-
-def apply_llm_explanations(search_finding_pairs):
-    enable_llm = env_bool("ENABLE_LLM_EXPLANATIONS", True)
-    if not enable_llm:
-        print("LLM explanation not enabled")
-        return
-
-    top_n = env_int("TOP_N", 10)
-    min_score = env_int("MIN_SCORE", 0)
-
-    candidates = [
-        (saved_search, finding)
-        for saved_search, finding in search_finding_pairs
-        if should_send_to_llm(saved_search, finding, min_score)
-    ]
-
-    if not candidates:
-        print('No findings matched the LLM filter for name containing "scao_notable".')
-        return
-
-    explainer = LLMExplainer()
-
-    for idx, (saved_search, finding) in enumerate(candidates[:top_n], start=1):
-        print(
-            f"[LLM] Explaining {idx}/{min(len(candidates), top_n)}: "
-            f"{finding.name} (score={finding.risk_score})"
+    for row in delta_rows:
+        name = row["saved_search_name"]
+        grouped.setdefault(
+            name,
+            {
+                "from_snapshot_date": str(row["from_snapshot_date"]),
+                "to_snapshot_date": str(row["to_snapshot_date"]),
+                "changes": [],
+                "old_snapshot": old_data.get(name, {}),
+                "new_snapshot": new_data.get(name, {}),
+            },
         )
-        try:
-            result = explainer.explain(saved_search, finding)
-            finding.llm_summary = result.get("summary", "")
-            finding.llm_impact = result.get("likely_impact", "")
-            finding.llm_suggestions = result.get("suggestions", [])
-        except Exception as e:
-            finding.llm_summary = f"LLM explanation failed: {e}"
-            finding.llm_impact = ""
-            finding.llm_suggestions = []
 
+        grouped[name]["changes"].append(
+            {
+                "change_type": row["change_type"],
+                "field_name": row["field_name"],
+                "old_value": row["old_value"],
+                "new_value": row["new_value"],
+            }
+        )
+
+    return grouped
+
+
+def build_generated_search_name(
+    original_name: str,
+    suffix: str = "_buildbyllmagent",
+) -> str:
+    marker = " - Rule"
+    if original_name.endswith(marker):
+        base = original_name[: -len(marker)]
+        return f"{base}{suffix}{marker}"
+    return f"{original_name}{suffix}"
+
+
+def normalize_generated_search_config(suggestion: dict) -> dict:
+    result = {}
+
+    result["search"] = str(suggestion.get("search", "")).strip()
+    if not result["search"]:
+        raise ValueError("Generated search is empty")
+
+    cron = suggestion.get("cron_schedule")
+    result["cron_schedule"] = str(cron).strip() if cron else "0 2 * * *"
+
+    earliest = suggestion.get("earliest_time")
+    result["earliest_time"] = str(earliest).strip() if earliest else "-15m"
+
+    latest = suggestion.get("latest_time")
+    result["latest_time"] = str(latest).strip() if latest else "now"
+
+    result["is_scheduled"] = bool(suggestion.get("is_scheduled", True))
+    result["disabled"] = True
+    result["actions"] = []
+
+    desc = suggestion.get("description")
+    result["description"] = str(desc).strip() if desc else ""
+
+    return result
 
 
 def main():
-    collector = SplunkCollector(
-        base_url=os.getenv("SPLUNK_BASE_URL", "https://localhost:8089"),
-        username=os.getenv("SPLUNK_USERNAME", "admin"),
-        password=os.getenv("SPLUNK_PASSWORD", "changeme"),
-        verify_ssl=env_bool("SPLUNK_VERIFY_SSL", False),
+    load_dotenv("app/.env")
+
+    snapshot_date = os.getenv("SNAPSHOT_DATE") or datetime.now().strftime("%Y-%m-%d")
+    search_name_filter = os.getenv("SEARCH_NAME_FILTER", "").strip()
+    source_label = os.getenv("SOURCE_LABEL", "local_splunk")
+    verify_ssl = env_bool("VERIFY_SSL", False)
+    enable_llm_delta_analysis = env_bool("ENABLE_LLM_DELTA_ANALYSIS", True)
+    debug_signals = env_bool("DEBUG_DERIVED_SIGNALS", False)
+
+    enable_build_safe_search = env_bool("ENABLE_BUILD_SAFE_SEARCH", False)
+    safe_search_suffix = os.getenv("SAFE_SEARCH_SUFFIX", "_buildbyllmagent")
+    safe_search_default_disabled = env_bool("SAFE_SEARCH_DEFAULT_DISABLED", True)
+    safe_search_target_app = os.getenv(
+        "SAFE_SEARCH_TARGET_APP",
+        "SplunkEnterpriseSecuritySuite",
+    )
+    safe_search_target_owner = os.getenv("SAFE_SEARCH_TARGET_OWNER", "nobody")
+    safe_search_enable_notable = env_bool("SAFE_SEARCH_ENABLE_NOTABLE", True)
+    safe_search_notable_security_domain = os.getenv(
+        "SAFE_SEARCH_NOTABLE_SECURITY_DOMAIN",
+        "threat",
+    )
+    safe_search_notable_severity = os.getenv(
+        "SAFE_SEARCH_NOTABLE_SEVERITY",
+        "medium",
     )
 
-    raw_items = collector.fetch_saved_searches()
-    searches = [normalize_saved_search(x) for x in raw_items]
+    print("Step 5: initialize database")
+    init_db()
 
-    search_finding_pairs = []
-    for saved_search in searches:
-        finding = score_search(saved_search)
-        search_finding_pairs.append((saved_search, finding))
+    print("Step 5: test database connection")
+    test_connection()
 
-    search_finding_pairs.sort(key=lambda pair: pair[1].risk_score, reverse=True)
+    print("Step 5: connect to Splunk and collect saved searches")
+    collector = SplunkCollector(
+        base_url=os.getenv("SPLUNK_BASE_URL"),
+        username=os.getenv("SPLUNK_USERNAME"),
+        password=os.getenv("SPLUNK_PASSWORD"),
+        verify_ssl=verify_ssl,
+    )
 
-    apply_llm_explanations(search_finding_pairs)
+    try:
+        saved_searches = collector.get_saved_searches()
+    except requests.RequestException as e:
+        print(f"Failed to fetch saved searches from Splunk: {e}")
+        raise
 
-    final_findings = [finding for _, finding in search_finding_pairs]
+    if search_name_filter:
+        saved_searches = [
+            s for s in saved_searches if search_name_filter.lower() in (s.name or "").lower()
+        ]
 
-    write_json(final_findings)
-    write_csv(final_findings)
-    write_markdown(final_findings)
+    print(f"Collected {len(saved_searches)} saved searches for snapshot date {snapshot_date}")
 
-    print(f" Analyzed {len(final_findings)} saved searches.")
+    print(f"Step 5: create snapshot run for {snapshot_date}")
+    run_id = insert_snapshot_run(
+        snapshot_date=snapshot_date,
+        total_count=len(saved_searches),
+        source_label=source_label,
+    )
+
+    print(f"Step 5: refresh snapshot rows for {snapshot_date}")
+    delete_snapshot_for_date(snapshot_date)
+
+    print("Step 5: insert saved search snapshots")
+    insert_saved_search_snapshots(
+        run_id=run_id,
+        snapshot_date=snapshot_date,
+        saved_searches=saved_searches,
+    )
+
+    print("Step 5: find previous snapshot date")
+    previous_snapshot_date = get_previous_snapshot_date(snapshot_date)
+
+    if not previous_snapshot_date:
+        print(
+            "No previous snapshot found. Snapshot saved, but no delta, "
+            "LLM analysis, or safe-search rebuild was generated yet."
+        )
+        return
+
+    print(f"Step 5: comparing {previous_snapshot_date} -> {snapshot_date}")
+
+    old_data = get_snapshot_by_date(previous_snapshot_date)
+    new_data = get_snapshot_by_date(snapshot_date)
+
+    delta_rows = diff_snapshots(
+        from_snapshot_date=previous_snapshot_date,
+        to_snapshot_date=snapshot_date,
+        old_data=old_data,
+        new_data=new_data,
+    )
+
+    print(f"Step 5: generated {len(delta_rows)} delta rows")
+
+    delete_deltas_for_to_snapshot_date(snapshot_date)
+    insert_delta_rows(delta_rows)
+
+    added_count = sum(1 for r in delta_rows if r["change_type"] == "added")
+    removed_count = sum(1 for r in delta_rows if r["change_type"] == "removed")
+    modified_count = sum(1 for r in delta_rows if r["change_type"] == "modified")
+
+    print(f"Added searches: {added_count}")
+    print(f"Removed searches: {removed_count}")
+    print(f"Modified field changes: {modified_count}")
+
+    if not enable_llm_delta_analysis:
+        print("LLM delta analysis is disabled. Step 5 completed without LLM analysis.")
+        return
+
+    if not delta_rows:
+        print("No delta rows found. Nothing to analyze with LLM.")
+        return
+
+    print("Step 5: load delta rows for LLM analysis")
+    stored_delta_rows = get_delta_rows_by_to_snapshot_date(snapshot_date)
+    grouped = group_deltas_by_saved_search(stored_delta_rows, old_data, new_data)
+    print(f"Step 5: grouped delta rows into {len(grouped)} changed saved searches")
+
+    explainer = LLMDeltaExplainer()
+    llm_rows = []
+
+    for saved_search_name, payload in grouped.items():
+        print(f"Analyzing changes for: {saved_search_name}")
+
+        derived_signals = calculate_overlap_signals(
+            payload["old_snapshot"],
+            payload["new_snapshot"],
+        )
+        if debug_signals:
+            print(f"Derived signals for {saved_search_name}: {derived_signals}")
+
+        try:
+            result = explainer.explain_delta_group(
+                saved_search_name=saved_search_name,
+                from_snapshot_date=payload["from_snapshot_date"],
+                to_snapshot_date=payload["to_snapshot_date"],
+                changes=payload["changes"],
+                old_snapshot=payload["old_snapshot"],
+                new_snapshot=payload["new_snapshot"],
+                derived_signals=derived_signals,
+            )
+        except Exception as e:
+            result = {
+                "summary": f"LLM analysis failed for {saved_search_name}.",
+                "operational_impact": str(e),
+                "risk_level": "medium",
+                "recommendations": "Review this saved search delta manually.",
+                "raw_llm_response": str(e),
+            }
+
+        llm_rows.append(
+            {
+                "from_snapshot_date": payload["from_snapshot_date"],
+                "to_snapshot_date": payload["to_snapshot_date"],
+                "saved_search_name": saved_search_name,
+                "summary": result.get("summary", ""),
+                "operational_impact": result.get("operational_impact"),
+                "risk_level": result.get("risk_level"),
+                "recommendations": result.get("recommendations"),
+                "raw_llm_response": result.get("raw_llm_response"),
+            }
+        )
+
+    delete_llm_analysis_for_to_snapshot_date(snapshot_date)
+    insert_llm_analysis_rows(llm_rows)
+
+    print("Step 5 completed successfully")
+    print(f"LLM analysis rows inserted: {len(llm_rows)}")
+
+    if not enable_build_safe_search:
+        print("Safe search build step is disabled.")
+        return
+
+    print("Step 6: find high-risk searches for safe rebuild")
+    high_risk_rows = get_high_risk_llm_analysis_rows_by_snapshot_date(snapshot_date)
+    print(f"High-risk searches to rebuild: {len(high_risk_rows)}")
+
+    if not high_risk_rows:
+        print("No high-risk searches found for safe rebuild.")
+        return
+
+    builder = LLMSavedSearchBuilder()
+
+    for row in high_risk_rows:
+        original_name = row["saved_search_name"]
+        new_name = build_generated_search_name(original_name, safe_search_suffix)
+
+        original_snapshot = get_snapshot_row_by_date_and_name(snapshot_date, original_name)
+        if not original_snapshot:
+            print(f"Skipping {original_name}: snapshot row not found.")
+            continue
+
+        llm_analysis_payload = {
+            "summary": row.get("summary"),
+            "operational_impact": row.get("operational_impact"),
+            "risk_level": row.get("risk_level"),
+            "recommendations": row.get("recommendations"),
+            "raw_llm_response": row.get("raw_llm_response"),
+        }
+
+        print(f"Building safer search for: {original_name} -> {new_name}")
+
+        try:
+            suggestion = builder.build_safer_search(
+                original_search_name=original_name,
+                original_snapshot=original_snapshot,
+                llm_analysis=llm_analysis_payload,
+            )
+            normalized = normalize_generated_search_config(suggestion)
+        except Exception as e:
+            print(f"Failed to build safer search for {original_name}: {e}")
+            continue
+
+        description_prefix = (
+            f"LLM-generated safer ES correlation search variant of {original_name}. "
+            f"Review before enabling in production. "
+        )
+        description = description_prefix + normalized["description"]
+
+        disabled_value = True if safe_search_default_disabled else normalized["disabled"]
+
+        try:
+            exists = collector.saved_search_exists(
+                new_name,
+                owner=safe_search_target_owner,
+                app=safe_search_target_app,
+            )
+
+            if exists:
+                collector.update_saved_search(
+                    name=new_name,
+                    search=normalized["search"],
+                    app=safe_search_target_app,
+                    owner=safe_search_target_owner,
+                    cron_schedule=normalized["cron_schedule"],
+                    earliest_time=normalized["earliest_time"],
+                    latest_time=normalized["latest_time"],
+                    is_scheduled=normalized["is_scheduled"],
+                    disabled=disabled_value,
+                    actions=[],
+                    description=description,
+                    correlationsearch_enabled=True,
+                    correlationsearch_label=new_name,
+                )
+                print(f"Updated ES correlation search: {new_name}")
+            else:
+                collector.create_saved_search(
+                    name=new_name,
+                    search=normalized["search"],
+                    app=safe_search_target_app,
+                    owner=safe_search_target_owner,
+                    cron_schedule=normalized["cron_schedule"],
+                    earliest_time=normalized["earliest_time"],
+                    latest_time=normalized["latest_time"],
+                    is_scheduled=normalized["is_scheduled"],
+                    disabled=disabled_value,
+                    actions=[],
+                    description=description,
+                    correlationsearch_enabled=True,
+                    correlationsearch_label=new_name,
+                )
+                print(f"Created ES correlation search: {new_name}")
+
+            if safe_search_enable_notable:
+                collector.update_saved_search(
+                    name=new_name,
+                    app=safe_search_target_app,
+                    owner=safe_search_target_owner,
+                    actions = ["notable"],
+                    notable_enabled=True,
+                    notable_rule_title=new_name,
+                    notable_rule_description=description,
+                    notable_security_domain=safe_search_notable_security_domain,
+                    notable_severity=safe_search_notable_severity,
+                )
+                print(f"Enabled notable settings for: {new_name}")
+
+        except Exception as e:
+            print(f"Failed to create/update ES correlation search {new_name}: {e}")
+
 
 if __name__ == "__main__":
     main()

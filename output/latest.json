@@ -103,13 +103,12 @@
       "Reduce lookback window if the use case allows",
       "Consider reducing schedule frequency or staggering start times"
     ],
-    "llm_summary": "This saved search runs every 5 minutes over the last 24 hours of _internal logs, counting all ERROR events without additional narrowing. Because it triggers notable and risk actions, its frequent schedule, long lookback, and broad base search can increase load and generate repeated alerts on overlapping data.",
-    "llm_impact": "If internal ERROR volume is high or widespread, this search may process and alert on large result sets repeatedly, increasing search workload and potentially creating noisy or redundant notables tied to infrastructure issues rather than specific security conditions.",
+    "llm_summary": "This correlation search runs every 5 minutes over the last 24 hours of _internal ERROR logs and triggers alert actions whenever at least five errors are found, but it does not narrow by sourcetype or data model, making the base search broader than necessary.",
+    "llm_impact": "The broad search over a long lookback, combined with frequent scheduling and enabled alert actions, can increase search workload and generate more notables than needed, which may contribute to Splunk resource contention and alert fatigue if error volumes are high.",
     "llm_suggestions": [
-      "Add more selective constraints (for example by sourcetype, component, or host) to reduce scanned data",
-      "Shorten the lookback window closer to the 5-minute schedule to avoid repeatedly reprocessing 24 hours of data",
-      "Adjust the schedule interval or align it with the chosen time window to reduce overlapping work",
-      "Confirm that all configured alert actions are necessary given the frequency and broad scope of this search"
+      "Tighten the base search with a sourcetype filter or other relevant constraints to reduce scanned data.",
+      "Shorten the lookback window from 24 hours if a smaller window still satisfies the monitoring objective.",
+      "Evaluate whether a less frequent schedule (or staggering with other searches) is acceptable for this use case."
     ]
   },
   {
